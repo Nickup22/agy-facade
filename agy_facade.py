@@ -6,10 +6,12 @@ Unofficial and experimental. Uses stream-json for chat and starts a new CLI
 process per turn from a warmed pool. See README.md for security boundaries.
 """
 import argparse, base64, hashlib, json, mimetypes, os, queue, re, shutil, subprocess, sys, threading, time
-import select, selectors, socket, urllib.parse, uuid
+import select, selectors, signal, socket, tempfile, urllib.parse, uuid
 from collections import deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from client_tools import ToolBridge, ToolProtocolError, prompt_data
 
 STATE_DIR = os.path.dirname(os.path.abspath(__file__))
 IMAGE_DIR = os.path.join(STATE_DIR, "agy_images")
@@ -37,7 +39,7 @@ DEFAULT_CONFIG = {
     "min_turn_gap_sec": 4,
     "turn_gap_jitter_sec": 1.5,
     "models_ttl_sec": 600,
-    "cleanup_chats": False,           # Opt in to cleanup of matching CLI session records.
+    "cleanup_chats": False,           # Use disposable homes for conversation-producing CLI processes.
     "enable_image_generation": False,
     "max_request_bytes": 24 * 1024**2,
     "facade_key": "",
@@ -173,9 +175,12 @@ class ModelCatalog:
 
     def _refresh(self):
         try:
-            out = subprocess.run([find_agy(), "models"], capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL, start_new_session=True,
-                                 timeout=60, cwd=STATE_DIR).stdout
+            if CFG.get("cleanup_chats"):
+                temp, _, workdir, env = conversation_home()
+                with temp:
+                    out = self._read_models(workdir, env)
+            else:
+                out = self._read_models(STATE_DIR, None)
             ids = []
             for line in out.splitlines():
                 parts = line.split("\t")
@@ -196,6 +201,17 @@ class ModelCatalog:
                                    "gemini-3.8-flash-low", "claude-sonnet-4-6",
                                    "claude-opus-4-6-thinking", "gpt-oss-120b-medium"]
                     self.loaded_at = time.time()
+
+
+    @staticmethod
+    def _read_models(workdir, env):
+        with subprocess.Popen([find_agy(), "models"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, stdin=subprocess.DEVNULL,
+                              start_new_session=True, cwd=workdir, env=env) as proc:
+            try:
+                return proc.communicate(timeout=60)[0]
+            finally:
+                stop_cli(proc)
 
 
 CATALOG = ModelCatalog()
@@ -368,7 +384,7 @@ def extract_data_uris_from_text(text):
     return cleaned, found
 
 
-def build_prompt_and_media(req_or_messages, maybe_messages=None):
+def build_prompt_and_media(req_or_messages, maybe_messages=None, *, tool_bridge=None):
     """Build a flattened prompt and (MIME type, bytes) attachments.
 
     Accept request-level attachments and message-level media, including inline
@@ -421,6 +437,11 @@ def build_prompt_and_media(req_or_messages, maybe_messages=None):
         role = m.get("role", "user")
         is_current_user_turn = (i == last_user_idx)
         turn_attached = []
+
+        if tool_bridge is not None and role == "tool":
+            # Result bodies are data, not attachments or a new user turn.
+            turns.append(prompt_data({"role": "tool", **tool_bridge.history[i]}))
+            continue
 
         for msg_key in ("images", "image", "picture", "pictures", "media", "files", "file", "attachment", "attachments", "image_url"):
             val = m.get(msg_key)
@@ -566,6 +587,8 @@ def build_prompt_and_media(req_or_messages, maybe_messages=None):
 
         if role in ("system", "developer"):
             system.append(content)
+        elif tool_bridge is not None:
+            turns.append(prompt_data({"role": role, "content": content, **tool_bridge.history.get(i, {})}))
         else:
             turns.append(f"[{role}]\n{content}")
 
@@ -581,9 +604,15 @@ def build_prompt_and_media(req_or_messages, maybe_messages=None):
     if CFG.get("preamble"):
         parts.append(CFG["preamble"])
     if system:
-        parts.append("<system_instructions>\n" + "\n\n".join(system) + "\n</system_instructions>")
+        instructions = prompt_data(system) if tool_bridge is not None else "\n\n".join(system)
+        parts.append("<system_instructions>\n" + instructions + "\n</system_instructions>")
     parts.append("<conversation>\n" + "\n\n".join(turns) + "\n</conversation>")
-    if active_media:
+    if tool_bridge is not None:
+        parts.append(tool_bridge.instructions())
+        if active_media:
+            parts.append("Inspect attachments with the CLI read_file tool only if necessary. "
+                         "After inspecting them, follow the client function bridge output format above.")
+    elif active_media:
         parts.append(
             "Write the next assistant message in plain text. "
             "You may use the read_file tool to inspect the attached media file(s). "
@@ -597,8 +626,16 @@ def build_prompt_and_media(req_or_messages, maybe_messages=None):
 
 
 def generate_image_via_agy(prompt, size=None, timeout=120):
+    if CFG.get("cleanup_chats"):
+        temp, profile, workdir, env = conversation_home()
+        with temp:
+            return _generate_image_via_agy(prompt, size, timeout, profile, workdir, env)
+    return _generate_image_via_agy(prompt, size, timeout, AGY_HOME, STATE_DIR, None)
+
+
+def _generate_image_via_agy(prompt, size, timeout, profile, workdir, env):
     os.makedirs(IMAGE_DIR, exist_ok=True)
-    brain_dir = os.path.join(AGY_HOME, "brain")
+    brain_dir = os.path.join(profile, "brain")
     existing_brain_images = set()
     if os.path.exists(brain_dir):
         for root, _, files in os.walk(brain_dir):
@@ -613,8 +650,14 @@ def generate_image_via_agy(prompt, size=None, timeout=120):
     )
     cmd = [find_agy(), "-p", instruction]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=STATE_DIR)
-    stdout = proc.stdout or ""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            stdin=subprocess.DEVNULL, cwd=workdir, env=env, start_new_session=True)
+    with proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        finally:
+            stop_cli(proc)
+    stdout = stdout or ""
 
     found_path = None
     if os.path.isdir(brain_dir):
@@ -637,7 +680,7 @@ def generate_image_via_agy(prompt, size=None, timeout=120):
             found_path = max(new_files)[1]
 
     if not found_path or not os.path.isfile(found_path):
-        err_msg = stdout.strip() or proc.stderr.strip() or "image generation failed to produce an image file"
+        err_msg = stdout.strip() or stderr.strip() or "image generation failed to produce an image file"
         raise AgyError(f"Image generation failed: {err_msg[:300]}", 502)
 
     ext = os.path.splitext(found_path)[1].lower() or ".jpg"
@@ -654,26 +697,34 @@ class AgyError(Exception):
         self.status = status
 
 
-def cleanup_conversation(conv_id):
-    """Try to remove local CLI records for one facade conversation."""
-    if not conv_id or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", conv_id) or not CFG.get("cleanup_chats"):
-        return
-    for base in ("conversations", "brain", "annotations"):
-        d = os.path.join(AGY_HOME, base)
-        try:
-            names = os.listdir(d)
-        except OSError:
-            continue
-        for name in names:
-            if name == conv_id or name == conv_id + ".json":
-                path = os.path.join(d, name)
-                try:
-                    if os.path.isdir(path) and not os.path.islink(path):
-                        shutil.rmtree(path)
-                    else:
-                        os.unlink(path)
-                except OSError:
-                    pass
+def conversation_home():
+    """Prepare a disposable CLI profile; this is not a filesystem sandbox."""
+    temp = tempfile.TemporaryDirectory(prefix="agy-facade-turn-")
+    home = temp.name
+    profile = os.path.join(home, ".gemini", "antigravity-cli")
+    workdir = os.path.join(home, "workspace")
+    try:
+        os.makedirs(profile, mode=0o700)
+        os.mkdir(workdir, mode=0o700)
+        # Reuse the official CLI login without reading or logging credentials here.
+        for name in ("antigravity-oauth-token", "installation_id"):
+            src = os.path.join(AGY_HOME, name)
+            if os.path.isfile(src):
+                os.symlink(src, os.path.join(profile, name))
+        env = dict(os.environ, HOME=home)
+        return temp, profile, workdir, env
+    except BaseException:
+        temp.cleanup()
+        raise
+
+
+def stop_cli(proc):
+    # Each managed child is its own process group; terminate any children as well.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
 
 
 class Worker:
@@ -687,15 +738,35 @@ class Worker:
         self.spawn_error = None
         self.ready = threading.Event()
         self.dead = False
-        os.makedirs(WORKDIR, exist_ok=True)
+        self.temp = None
+        self.profile = AGY_HOME
+        self.workdir = WORKDIR
+        env = None
+        if CFG.get("cleanup_chats"):
+            self.temp, self.profile, self.workdir, env = conversation_home()
+        else:
+            os.makedirs(self.workdir, exist_ok=True)
         cmd = [find_agy(), "--input-format", "stream-json", "--output-format", "stream-json",
-               "-p=", "--disable-slash-commands", "--model", model]
+               "-p=", "--disable-slash-commands", "--mode", "plan", "--model", model]
         if effort:
             cmd += ["--effort", effort]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd=WORKDIR,
-                                     start_new_session=True)
-        threading.Thread(target=self._pump, daemon=True).start()
+        self.proc = None
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd=self.workdir,
+                                         env=env, start_new_session=True)
+            self.pump = threading.Thread(target=self._pump, daemon=True)
+            self.pump.start()
+        except BaseException:
+            try:
+                if self.proc is not None:
+                    stop_cli(self.proc)
+                    self.proc.stdin.close()
+                    self.proc.stdout.close()
+            finally:
+                if self.temp is not None:
+                    self.temp.cleanup()
+            raise
 
     def _pump(self):
         try:
@@ -727,7 +798,7 @@ class Worker:
     def wait_ready(self, timeout):
         return self.ready.wait(timeout) and not self.dead
 
-    def run_turn(self, prompt, media_items=None, on_delta=None, timeout=300, abort_event=None, stop=None):
+    def run_turn(self, prompt, media_items=None, on_delta=None, timeout=300, abort_event=None, stop=None, *, tool_protocol=False):
         """Stage media in the session directory and send one user event.
 
         Supports cancellation and stop sequences.
@@ -737,10 +808,10 @@ class Worker:
             conv_id = self.conversation_id
             if not isinstance(conv_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", conv_id):
                 raise AgyError("agy did not return a usable media session ID")
-            upload_dir = os.path.join(AGY_HOME, "brain", conv_id, ".user_uploaded")
+            upload_dir = os.path.join(self.profile, "brain", conv_id, ".user_uploaded")
             os.makedirs(upload_dir, exist_ok=True)
             images_paths, audios_paths = [], []
-            ws_dir = os.path.join(WORKDIR, "uploads")
+            ws_dir = os.path.join(self.workdir, "uploads")
             os.makedirs(ws_dir, exist_ok=True)
             for i, (mime, data) in enumerate(media_items):
                 ext = MIME_EXT_MAP.get(mime, ".jpg" if mime.startswith("image/") else ".wav")
@@ -772,8 +843,9 @@ class Worker:
                     "You MUST use the read_file tool to inspect the image file(s) listed above before answering. "
                     "Make sure to inspect every image file so you can distinguish between different photos or compare them. "
                     "Directly call the read_file tool without generating thought commentary. "
-                    "After reading the image(s), write your final assistant response in plain text. "
-                    "Do not run terminal commands, edit files, or invoke any other tools."
+                    + ("After reading the image(s), follow the client function bridge output format. "
+                       if tool_protocol else "After reading the image(s), write your final assistant response in plain text. ")
+                    + "Do not run terminal commands, edit files, or invoke any other tools."
                 )
             if audios_paths:
                 meta_parts.append(f"The user has attached {len(audios_paths)} audio file(s):")
@@ -782,8 +854,9 @@ class Worker:
                 meta_parts.append(
                     "You MUST use the read_file tool to inspect the audio file(s) listed above before answering. "
                     "Directly call the read_file tool without generating thought commentary. "
-                    "After reading, write your final assistant response in plain text. "
-                    "Do not run terminal commands, edit files, or invoke any other tools."
+                    + ("After reading, follow the client function bridge output format. "
+                       if tool_protocol else "After reading, write your final assistant response in plain text. ")
+                    + "Do not run terminal commands, edit files, or invoke any other tools."
                 )
 
             if meta_parts:
@@ -820,9 +893,13 @@ class Worker:
             stop_list = [stop]
         elif isinstance(stop, list):
             stop_list = [s for s in stop if isinstance(s, str) and s]
-        for def_stop in ("\n[user]", "\n[User]", "\n<conversation>", "\n</conversation>"):
-            if def_stop not in stop_list:
-                stop_list.append(def_stop)
+        if tool_protocol:
+            # Preserve the whole envelope; apply text stop sequences only after parsing.
+            stop_list = []
+        else:
+            for def_stop in ("\n[user]", "\n[User]", "\n<conversation>", "\n</conversation>"):
+                if def_stop not in stop_list:
+                    stop_list.append(def_stop)
 
         text_parts, usage = [], None
         last_step_idx = None
@@ -912,6 +989,8 @@ class Worker:
                 )
 
                 if r.get("status") == "SUCCESS":
+                    if tool_protocol and stopped:
+                        raise AgyError("agy stopped before completing the client tool response", 502)
                     if not on_delta and r_resp.strip():
                         text = r_resp
                     else:
@@ -927,7 +1006,7 @@ class Worker:
 
                 # The CLI may include a partial reply with an error status.
                 rescued_text = "".join(text_parts).strip() or r_resp.strip()
-                if rescued_text and is_safety:
+                if rescued_text and is_safety and not tool_protocol:
                     log(f"⚠️ [SAFETY RESCUE] Returning partial text ({len(rescued_text)} characters) despite the ERROR status")
                     for s in stop_list:
                         if s in rescued_text:
@@ -949,12 +1028,14 @@ class Worker:
 
     def close(self):
         try:
-            if self.proc.poll() is None:
-                self.proc.kill()
-            self.proc.wait()
+            stop_cli(self.proc)
+            self.pump.join(timeout=2)
         finally:
-            self.proc.stdin.close()
-            cleanup_conversation(self.conversation_id)
+            try:
+                self.proc.stdin.close()
+            finally:
+                if self.temp is not None:
+                    self.temp.cleanup()
 
 
 class Pool:
@@ -1101,6 +1182,16 @@ PACER = Pacer()
 EFFORT_MAP = {"minimal": "low", "low": "low", "medium": "medium",
               "high": "high", "xhigh": "xhigh", "max": "max"}
 IMAGE_MODELS = ("image-generator", "imagen-3", "dall-e-3")
+HYDROGEN_EFFORT_VARIANTS = frozenset(
+    f"gemini-4-hydrogen-{level}" for level in ("low", "medium", "high", "xhigh")
+)
+
+
+def select_chat_effort(model, requested_effort):
+    # These model IDs already set the effort; a separate CLI flag can conflict.
+    if model in HYDROGEN_EFFORT_VARIANTS:
+        return None
+    return EFFORT_MAP.get(str(requested_effort or "").lower())
 
 
 def openai_error(status, message, etype="upstream_error"):
@@ -1407,8 +1498,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, openai_error(400, "messages required", "invalid_request_error"))
 
         t0 = time.time()
+        try:
+            bridge = ToolBridge.from_request(req, messages)
+        except ToolProtocolError as e:
+            return self._json(400, openai_error(400, str(e), "invalid_request_error"))
 
         if model in IMAGE_MODELS:
+            if bridge is not None:
+                return self._json(400, openai_error(400, "image generation does not support tools", "invalid_request_error"))
             if not CFG.get("enable_image_generation"):
                 return self._json(404, openai_error(404, "image generation is disabled", "invalid_request_error"))
             prompt = ""
@@ -1431,8 +1528,8 @@ class Handler(BaseHTTPRequestHandler):
                 400, f"model {model} is not selectable by agy; see GET /v1/models",
                 "invalid_request_error"))
 
-        effort = EFFORT_MAP.get(str(req.get("reasoning_effort") or "").lower())
-        prompt, media_items = build_prompt_and_media(req, messages)
+        effort = select_chat_effort(model, req.get("reasoning_effort"))
+        prompt, media_items = build_prompt_and_media(req, messages, tool_bridge=bridge)
 
         log(f"--> POST /v1/chat/completions: model={model}, msgs={len(messages)}, media={len(media_items)} {[m[0] for m in media_items]}")
 
@@ -1452,9 +1549,8 @@ class Handler(BaseHTTPRequestHandler):
 
         stop = req.get("stop")
 
-        if req.get("stream"):
-            return self._serve(prompt, model, effort, key_name, stream=True, t0=t0, media_items=media_items, stop=stop)
-        return self._serve(prompt, model, effort, key_name, stream=False, t0=t0, media_items=media_items, stop=stop)
+        return self._serve(prompt, model, effort, key_name, stream=bool(req.get("stream")),
+                           t0=t0, media_items=media_items, stop=stop, tool_bridge=bridge)
 
     def _serve_image_generation_chat(self, prompt, model, key_name, stream, t0):
         try:
@@ -1551,7 +1647,7 @@ class Handler(BaseHTTPRequestHandler):
                 "data": [{"url": img_url, "revised_prompt": prompt}]
             })
 
-    def _serve(self, prompt, model, effort, key_name, stream, t0, media_items=None, stop=None):
+    def _serve(self, prompt, model, effort, key_name, stream, t0, media_items=None, stop=None, tool_bridge=None):
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
         chunks = queue.Queue(maxsize=64)
@@ -1580,7 +1676,7 @@ class Handler(BaseHTTPRequestHandler):
                             return None
                     if self._client_disconnected():
                         raise ConnectionResetError
-                    if not stream:
+                    if not stream or tool_bridge is not None:
                         finished.wait(0.25)
                     else:
                         try:
@@ -1592,14 +1688,38 @@ class Handler(BaseHTTPRequestHandler):
             def run_turn():
                 w = POOL.acquire(model, effort, abort_event=abort_event)
                 try:
+                    if tool_bridge is not None:
+                        return w.run_turn(prompt, media_items, None, CFG["request_timeout_sec"],
+                                          abort_event=abort_event, tool_protocol=True)
                     return w.run_turn(prompt, media_items, on_delta if stream else None,
                                       CFG["request_timeout_sec"], abort_event=abort_event, stop=stop)
                 finally:
                     POOL.release_dead(w)
 
             try:
-                text, usage = PACER.run(run_turn, abort_event)
+                try:
+                    text, usage = PACER.run(run_turn, abort_event)
+                except AgyError as first:
+                    # One silent retry for transient upstream 5xx on non-streaming turns;
+                    # nothing was delivered to the client yet, so the turn is safe to repeat.
+                    if first.status != 502 or stream or tool_bridge is not None or abort_event.is_set():
+                        raise
+                    log(f"{model}: agy 502, retrying once in 3s")
+                    if abort_event.wait(3):
+                        raise
+                    text, usage = PACER.run(run_turn, abort_event)
+                if tool_bridge is not None:
+                    calls = tool_bridge.parse(text)
+                    if calls is not None:
+                        result["tool_calls"] = calls
+                        text = None
+                    elif isinstance(stop, (str, list)):
+                        stops = [stop] if isinstance(stop, str) else stop
+                        text = text[:min((text.find(s) for s in stops if isinstance(s, str) and s and s in text),
+                                         default=len(text))]
                 result.update(text=text, usage=usage)
+            except ToolProtocolError as e:
+                result.update(error=AgyError(str(e), 502))
             except AgyError as e:
                 result.update(error=e)
             except Exception as e:
@@ -1610,7 +1730,8 @@ class Handler(BaseHTTPRequestHandler):
         thread = threading.Thread(target=job, daemon=True)
         thread.start()
         try:
-            return self._deliver_chat(cid, created, model, stream, t0, result, next_chunk)
+            return self._deliver_chat(cid, created, model, stream, t0, result, next_chunk,
+                                      buffered=tool_bridge is not None)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             log(f"{model}: client disconnected or stopped reading")
         finally:
@@ -1618,9 +1739,10 @@ class Handler(BaseHTTPRequestHandler):
             abort_event.set()
             thread.join()
 
-    def _deliver_chat(self, cid, created, model, stream, t0, result, next_chunk):
-        if not stream:
+    def _deliver_chat(self, cid, created, model, stream, t0, result, next_chunk, *, buffered=False):
+        if not stream or buffered:
             next_chunk()
+        if not stream or (buffered and "error" in result):
             if "error" in result:
                 e = result["error"]
                 log(f"{model}: agy {e.status} in {time.time()-t0:.1f}s")
@@ -1630,11 +1752,13 @@ class Handler(BaseHTTPRequestHandler):
                 STATS["tokens"]["prompt"] += usage["prompt_tokens"]
                 STATS["tokens"]["completion"] += usage["completion_tokens"]
             log(f"{model}: completed in {time.time()-t0:.1f}s, tokens: {usage['total_tokens']}")
+            message = {"role": "assistant", "content": result["text"]}
+            if "tool_calls" in result:
+                message["tool_calls"] = result["tool_calls"]
             return self._json(200, {
                 "id": cid, "object": "chat.completion", "created": created, "model": model,
-                "choices": [{"index": 0,
-                             "message": {"role": "assistant", "content": result["text"]},
-                             "finish_reason": "stop"}],
+                "choices": [{"index": 0, "message": message,
+                             "finish_reason": "tool_calls" if "tool_calls" in result else "stop"}],
                 "usage": usage})
 
         self.send_response(200)
@@ -1645,7 +1769,16 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         sent_role = False
         try:
-            while True:
+            if buffered:
+                d = {"role": "assistant"}
+                if "tool_calls" in result:
+                    d["tool_calls"] = [dict(call, index=i) for i, call in enumerate(result["tool_calls"])]
+                else:
+                    d["content"] = result["text"]
+                chunk = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                         "model": model, "choices": [{"index": 0, "delta": d, "finish_reason": None}]}
+                self.wfile.write(b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n")
+            while not buffered:
                 delta = next_chunk()
                 if delta is None:
                     break
@@ -1671,7 +1804,8 @@ class Handler(BaseHTTPRequestHandler):
                     STATS["tokens"]["completion"] += usage["completion_tokens"]
                 fin = {"id": cid, "object": "chat.completion.chunk", "created": created,
                        "model": model,
-                       "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                       "choices": [{"index": 0, "delta": {},
+                                    "finish_reason": "tool_calls" if "tool_calls" in result else "stop"}],
                        "usage": usage}
                 self.wfile.write(b"data: " + json.dumps(fin, ensure_ascii=False).encode() + b"\n\n")
             self.wfile.write(b"data: [DONE]\n\n")

@@ -226,8 +226,9 @@ class QueueTest(unittest.TestCase):
             self.wait_for(lambda: self.server.turn_queue.status()['waiting'] == 1)
             image.assert_not_called()
             self.release.set()
-            self.assertEqual(fail.result(3)[0], 502)
-            self.assertEqual(pending.result(3)[0], 200)
+            # Non-streaming 502 turns get one silent retry after a 3s pause.
+            self.assertEqual(fail.result(8)[0], 502)
+            self.assertEqual(pending.result(8)[0], 200)
             image.assert_called_once()
 
 
